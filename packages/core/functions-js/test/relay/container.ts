@@ -1,45 +1,28 @@
 import * as fs from 'fs'
 import { nanoid } from 'nanoid'
 import { sign } from 'jsonwebtoken'
-import { GenericContainer, Network, StartedTestContainer, Wait } from 'testcontainers'
-import { ExecResult } from 'testcontainers/dist/docker/types'
+import {
+  GenericContainer,
+  Network,
+  StartedNetwork,
+  StartedTestContainer,
+  Wait,
+} from 'testcontainers'
 import { attach, log } from '../utils/jest-custom-reporter'
 
-/**
- * A Relay contains a running relay container that has a unique ID and two promises:
- * one for the `deno cache` and one for the `deno run` the required function
- */
 export class Relay {
   container: StartedTestContainer
+  network: StartedNetwork
   id: string
-  execCache: Promise<ExecResult>
-  execRun: Promise<ExecResult>
-  constructor(
-    container: StartedTestContainer,
-    id: string,
-    execCache: Promise<ExecResult>,
-    execRun: Promise<ExecResult>
-  ) {
+  constructor(container: StartedTestContainer, network: StartedNetwork, id: string) {
     this.container = container
+    this.network = network
     this.id = id
-    this.execCache = execCache
-    this.execRun = execRun
   }
 
-  /**
-   * Safely stops the relay container and cleans up exec processes
-   */
   async stop(): Promise<void> {
-    try {
-      // Try to stop the container - this will trigger cleanup of exec instances
-      await this.container.stop({ timeout: 5000 })
-    } catch (error: any) {
-      // Ignore "no such exec" errors during cleanup - they're harmless
-      if (!error?.message?.includes('no such exec')) {
-        throw error
-      }
-      // Container is already stopped or exec instances are gone, which is fine
-    }
+    await this.container.stop({ timeout: 5000 })
+    await this.network.stop()
   }
 }
 
@@ -86,16 +69,34 @@ export async function runRelay(
 
   // start relay and function
   log(`start relay ${slug + '-' + id}`)
-  const startedRelay = await relay.start()
-  const execCache = startedRelay.exec(['deno', 'cache', `/home/deno/${slug}/index.ts`])
-  const execRun = startedRelay.exec([
-    'deno',
-    'run',
-    '--allow-all',
-    '--watch',
-    '--unstable',
-    `/home/deno/${slug}/index.ts`,
-  ])
+  const startedRelay = await relay.start().catch(async (error) => {
+    await network.stop().catch((stopError) => log(`failed to stop network ${id}: ${stopError}`))
+    throw error
+  })
+  const started = new Relay(startedRelay, network, id)
+  const functionPath = `/home/deno/${slug}/index.ts`
+  try {
+    for (const command of [
+      ['deno', 'cache', functionPath],
+      [
+        'sh',
+        '-c',
+        'deno run --allow-all --watch --unstable "$1" > /tmp/function.log 2>&1 < /dev/null &',
+        'sh',
+        functionPath,
+      ],
+    ]) {
+      const { exitCode, output } = await startedRelay.exec(command)
+      if (exitCode !== 0) {
+        throw new Error(`Failed to start function ${slug}: ${output}`)
+      }
+    }
+  } catch (error) {
+    await started
+      .stop()
+      .catch((stopError) => log(`failed to stop relay ${slug + '-' + id}: ${stopError}`))
+    throw error
+  }
 
   // wait till function is running
   log(`check function is healthy: ${slug + '-' + id}`)
@@ -114,7 +115,7 @@ export async function runRelay(
         log(`function started to serve: ${slug + '-' + id}`)
         // Add a small delay after health check passes to ensure full readiness
         await new Promise((resolve) => setTimeout(resolve, 1000))
-        return new Relay(startedRelay, id, execCache, execRun)
+        return started
       }
     } catch (error) {
       // Native fetch throws an error when it encounters HTTP 101 (WebSocket upgrade)
@@ -125,7 +126,7 @@ export async function runRelay(
         // The server is responding, so consider it ready
         log(`function started to serve (detected via error): ${slug + '-' + id}`)
         await new Promise((resolve) => setTimeout(resolve, 1000))
-        return new Relay(startedRelay, id, execCache, execRun)
+        return started
       }
       // For other errors (connection refused, etc.), continue retrying
     }
@@ -134,8 +135,9 @@ export async function runRelay(
 
   // if function hasn't started, stop container and throw
   log(`function failed to start: ${slug + '-' + id}`)
-  startedRelay.stop()
-  throw new Error("function haven'start correctly")
+  const { output } = await startedRelay.exec(['cat', '/tmp/function.log'])
+  await started.stop()
+  throw new Error(`function hasn't started correctly: ${output}`)
 }
 
 /**
